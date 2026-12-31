@@ -24,6 +24,8 @@ const TEST_MODE = process.env.CELS_TEST === "1";
 const TOKEN = (process.env.TOKEN || "").trim();
 const GUILD_ID = (process.env.GUILD_ID || "").trim();
 const CHANNEL_ID = (process.env.CHANNEL_ID || "").trim(); // voice channel yang dijaga 24/7
+// Server tempat voice itu berada. Kosong = sama dengan GUILD_ID. Isi kalau voice dan chat ada di server berbeda.
+const VOICE_GUILD_ID = (process.env.VOICE_GUILD_ID || "").trim() || GUILD_ID;
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
 const SECRETS = [TOKEN, GEMINI_API_KEY].filter(Boolean);
 
@@ -1119,7 +1121,7 @@ function disconnectVoice() {
   const current = voice.connection;
   voice.connection = null;
   if (current) { try { current.destroy(); } catch {} }
-  const stray = getVoiceConnection(GUILD_ID);
+  const stray = getVoiceConnection(VOICE_GUILD_ID);
   if (stray) { try { stray.destroy(); } catch {} }
 }
 
@@ -1156,14 +1158,14 @@ async function connectToVC() {
   let connection = null;
 
   try {
-    const guild = client.guilds.cache.get(GUILD_ID);
-    if (!guild) throw new Error(`Guild tidak ditemukan: ${GUILD_ID}`);
+    const guild = client.guilds.cache.get(VOICE_GUILD_ID);
+    if (!guild) throw new Error(`Aeden belum ada di server voice ${VOICE_GUILD_ID}. Undang dulu: https://discord.com/oauth2/authorize?client_id=${client.user?.id}&scope=bot&permissions=1049600`);
 
     let channel = guild.channels.cache.get(CHANNEL_ID);
     if (!channel) channel = await guild.channels.fetch(CHANNEL_ID).catch(() => null);
     if (!channel) {
       const visible = guild.channels.cache.filter((c) => c.isVoiceBased()).map((c) => `${c.name}=${c.id}`).slice(0, 10).join(", ");
-      throw new Error(`Voice channel ${CHANNEL_ID} tidak ada di server "${guild.name}" (GUILD_ID ${GUILD_ID}). Voice channel di server itu: ${visible || "tidak ada"}`);
+      throw new Error(`Voice channel ${CHANNEL_ID} tidak ada di server "${guild.name}" (ID ${VOICE_GUILD_ID}). Voice channel di server itu: ${visible || "tidak ada"}`);
     }
     if (!channel.isVoiceBased()) throw new Error("CHANNEL_ID bukan voice channel.");
 
@@ -1176,12 +1178,12 @@ async function connectToVC() {
     const old = voice.connection;
     voice.connection = null;
     if (old) { try { old.destroy(); } catch {} }
-    const stray = getVoiceConnection(GUILD_ID);
+    const stray = getVoiceConnection(VOICE_GUILD_ID);
     if (stray) { try { stray.destroy(); } catch {} }
 
     connection = joinVoiceChannel({
       channelId: CHANNEL_ID,
-      guildId: GUILD_ID,
+      guildId: VOICE_GUILD_ID,
       adapterCreator: guild.voiceAdapterCreator,
       selfDeaf: false,
       selfMute: false,
@@ -1211,8 +1213,8 @@ function voiceWatchdog() {
   if (shuttingDown || !settings.voiceEnabled) return;
   if (voice.connecting || voice.timer) return;
 
-  const connection = getVoiceConnection(GUILD_ID);
-  const me = client.guilds.cache.get(GUILD_ID)?.members?.me;
+  const connection = getVoiceConnection(VOICE_GUILD_ID);
+  const me = client.guilds.cache.get(VOICE_GUILD_ID)?.members?.me;
   const currentChannelId = me?.voice?.channelId;
   const status = connection?.state?.status;
 

@@ -11,7 +11,7 @@ const path = require("node:path");
 //  - Autonomous chat : SATU scheduler (setTimeout rekursif, anti-dobel, ada watchdog) yang memeriksa
 //                      kondisi, minta Gemini bikin pesan, lalu kirim ke MAIN_CHAT_CHANNEL_ID saja.
 //  - Diagnostik      : semua keputusan (bicara / diam / diblokir + alasannya) dicatat dan ditampilkan
-//                      lewat /aedenadmin (alias lama: /celsadmin).
+//                      lewat /aedenadmin.
 //  - Penyimpanan     : satu file JSON atomik (tmp -> fsync -> .bak -> rename).
 // =====================================================
 
@@ -84,16 +84,6 @@ const OWNER_ID = envSnowflake("OWNER_ID") || "526328523204329492";
 const CELS_ADMIN_ROLE_NAME = "redflagfinalboss";
 const CELS_ADMIN_ROLE_ID = envSnowflake("CELS_ADMIN_ROLE_ID");
 
-// Interaksi AI-ke-AI (Aeden x Cels). Tanpa PEER_BOT_ID fitur ini otomatis nonaktif.
-const PEER_BOT_ID = envSnowflake("PEER_BOT_ID");                 // Discord User ID bot Cels (BUKAN username)
-const PEER_BOT_NAME = (process.env.PEER_BOT_NAME || "Cels").trim().slice(0, 32) || "Cels";
-const PEER_ENABLED = envBool("PEER_AI_ENABLED", true);           // false = terkunci mati (admin tidak bisa menyalakan)
-const PEER_MAX_CHAIN = envInt("PEER_MAX_CHAIN", 3, 1, 6);        // maks balasan berantai per sesi
-const PEER_COOLDOWN_MS = envInt("PEER_COOLDOWN_SECONDS", 300, 10, 3600) * 1000; // jeda antar sesi
-const PEER_SPONTANEOUS = envBool("PEER_SPONTANEOUS", true);      // boleh memulai ngobrol sendiri
-const PEER_STARTER_CHANCE = envInt("PEER_STARTER_CHANCE", 25, 0, 100); // % starter Aeden yang sengaja mengajak Cels
-const PEER_CHANNEL_IDS = (process.env.PEER_CHANNEL_IDS || "").split(",").map((s) => s.trim()).filter((s) => /^\d{17,20}$/.test(s)); // kosong = hanya MAIN_CHAT_CHANNEL_ID
-
 // Autonomous chat (semua bisa diubah lewat env; satuan ada di nama / komentar)
 const AUTOCHAT_ENABLED = envBool("AUTONOMOUS_CHAT_ENABLED", true);
 const AUTOCHAT_TICK_MS = envInt("AUTONOMOUS_CHAT_TICK_SECONDS", 120, 15, 3600) * 1000;          // detik: seberapa sering scheduler memeriksa
@@ -157,7 +147,7 @@ const STORE_PATH_CONFIGURED = Boolean(ENV_MEMORY_PATH || RAILWAY_VOLUME_PATH);
 const BRAIN_SECRET_RE = /AIza[0-9A-Za-z_-]{20,}|[A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,}/;
 
 const brainMemory = { messages: [], topics: [], worldNotes: [], lastSummaryAt: 0, seq: 0, summarizedSeq: 0 };
-const loadedStore = { userFacts: {}, userSessions: {}, settings: {}, peer: {} };
+const loadedStore = { userFacts: {}, userSessions: {}, settings: {} };
 // Semua yang harus selamat dari restart. sleepUntil: 0 = bangun, -1 = tidur sampai dibangunkan, angka = epoch ms.
 const autonomyState = {
   lastAutonomousAt: 0, lastEventAt: 0, lastQuietAt: 0, hourHits: [], dayHits: [],
@@ -166,7 +156,6 @@ const autonomyState = {
 const storeSources = { memories: null, hourWindow: null, dayWindow: null, settings: null };
 const storeHealth = { lastOkAt: 0, lastError: "" };
 let brainGeneration = 0;
-let peerAI = null; // diisi di bagian PEER AI (setelah client & AI siap)
 
 function finiteList(list, max) {
   return Array.isArray(list) ? list.filter((n) => Number.isFinite(n)).slice(-max) : [];
@@ -208,7 +197,6 @@ function loadBrainMemory() {
   loadedStore.userFacts = plainObject(parsed.userFacts);
   loadedStore.userSessions = plainObject(parsed.userSessions);
   loadedStore.settings = plainObject(parsed.settings);
-  loadedStore.peer = plainObject(parsed.peer);
 
   const a = plainObject(parsed.autonomy);
   for (const key of ["lastAutonomousAt", "lastEventAt", "lastQuietAt"]) {
@@ -251,7 +239,6 @@ function writeStoreNow() {
         dayHits: storeSources.dayWindow ? storeSources.dayWindow.dump() : autonomyState.dayHits,
       },
       settings: storeSources.settings ? { ...storeSources.settings } : loadedStore.settings,
-      peer: peerAI ? peerAI.exportState() : loadedStore.peer,
     };
 
     fs.mkdirSync(path.dirname(CELS_MEMORY_PATH), { recursive: true });
@@ -462,12 +449,10 @@ const {
   Events,
   GatewayIntentBits,
   Partials,
-  EmbedBuilder,
   REST,
   Routes,
   SlashCommandBuilder,
   PermissionFlagsBits,
-  ChannelType,
 } = require("discord.js");
 
 const {
@@ -476,8 +461,6 @@ const {
   VoiceConnectionStatus,
   entersState,
 } = require("@discordjs/voice");
-
-const { createPeerAI } = require("./peer-ai");
 
 const client = new Client({
   intents: [
@@ -1178,7 +1161,10 @@ async function connectToVC() {
 
     let channel = guild.channels.cache.get(CHANNEL_ID);
     if (!channel) channel = await guild.channels.fetch(CHANNEL_ID).catch(() => null);
-    if (!channel) throw new Error(`Voice channel tidak ditemukan: ${CHANNEL_ID}`);
+    if (!channel) {
+      const visible = guild.channels.cache.filter((c) => c.isVoiceBased()).map((c) => `${c.name}=${c.id}`).slice(0, 10).join(", ");
+      throw new Error(`Voice channel ${CHANNEL_ID} tidak ada di server "${guild.name}" (GUILD_ID ${GUILD_ID}). Voice channel di server itu: ${visible || "tidak ada"}`);
+    }
     if (!channel.isVoiceBased()) throw new Error("CHANNEL_ID bukan voice channel.");
 
     const me = guild.members.me;
@@ -1336,7 +1322,6 @@ function speakGate({ mode = "starter", force = false, ignoreBusy = false } = {})
   if (!provider.isAvailable()) return `AI sedang dijeda (backoff): ${truncate(provider.lastError || "gagal beruntun", 90)}`;
   if (!ignoreBusy && autoChat.busy) return "pemanggilan AI otonom lain sedang berjalan";
   if (autoChat.mentionsInFlight > 0) return "sedang membalas mention";
-  if (peerAI && peerAI.isBusy()) return `sedang ngobrol dengan ${PEER_BOT_NAME}`;
   if (force || mode === "followup") return null;
 
   const now = Date.now();
@@ -1449,7 +1434,7 @@ async function primeMainChatBuffer(channel) {
 
     for (const msg of list) {
       const isCels = msg.author.id === client.user.id;
-      if (msg.author.bot && !isCels && !(peerAI && peerAI.isPeerAuthor(msg))) continue;
+      if (msg.author.bot && !isCels) continue;
       const text = cleanUserText(msg.cleanContent || msg.content, 200);
       if (!text) continue;
 
@@ -1460,7 +1445,6 @@ async function primeMainChatBuffer(channel) {
         text,
         ts: msg.createdTimestamp,
         cels: isCels,
-        peer: !isCels && Boolean(msg.author.bot),
       });
       if (isCels) lastCelsMainAt = Math.max(lastCelsMainAt, msg.createdTimestamp);
     }
@@ -1513,7 +1497,7 @@ function pushMainChatEntry(entry) {
   if (!entry.text) return;
   mainChat.buffer.push(entry);
   while (mainChat.buffer.length > LIMITS.mainChatBufferSize) mainChat.buffer.shift();
-  if (!entry.cels && !entry.peer) mainChat.lastHumanAt = entry.ts;
+  if (!entry.cels) mainChat.lastHumanAt = entry.ts;
 }
 
 function recordCelsReply(text) {
@@ -1539,7 +1523,7 @@ function registerCelsMainMessage(text, mode) {
 
 function humanActivity(windowMs) {
   const cutoff = Date.now() - windowMs;
-  const humans = mainChat.buffer.filter((item) => !item.cels && !item.peer && item.ts >= cutoff);
+  const humans = mainChat.buffer.filter((item) => !item.cels && item.ts >= cutoff);
   return { count: humans.length, authors: new Set(humans.map((item) => item.authorId)).size };
 }
 function humanMessagesSinceCels() {
@@ -1556,7 +1540,7 @@ function formatTranscript(limit, withAge) {
   const now = Date.now();
   return items
     .map((item) => {
-      const who = item.cels ? "Aeden" : item.peer ? `${cleanName(item.name)} [AI lain, bukan manusia]` : `${item.authorId === OWNER_ID ? "[PEMILIK] " : ""}${cleanName(item.name)}`;
+      const who = item.cels ? "Aeden" : `${item.authorId === OWNER_ID ? "[PEMILIK] " : ""}${cleanName(item.name)}`;
       const age = withAge ? `[${Math.max(0, Math.round((now - item.ts) / 60000))} menit lalu] ` : "";
       return `${age}${who}: ${item.text}`;
     })
@@ -1569,7 +1553,7 @@ function activeMembersBlock() {
   const seen = new Map();
   for (let i = mainChat.buffer.length - 1; i >= 0 && seen.size < 4; i--) {
     const item = mainChat.buffer[i];
-    if (item.cels || item.peer || !item.authorId || seen.has(item.authorId)) continue;
+    if (item.cels || !item.authorId || seen.has(item.authorId)) continue;
     seen.set(item.authorId, cleanName(item.name));
   }
   const lines = [];
@@ -1622,7 +1606,7 @@ async function updateBrainSummaryIfNeeded() {
 }
 
 // ---------- Prompt & eksekusi ----------
-function buildAutoChatPrompt(mode, forceSpeak = false, addressPeer = false) {
+function buildAutoChatPrompt(mode, forceSpeak = false) {
   const mustSpeak = forceSpeak
     ? "Kali ini lu WAJIB bicara. Jangan tulis NO_REPLY; cari sudut yang segar dan spesifik."
     : "Diam (NO_REPLY) itu pengecualian, bukan kebiasaan: pakai hanya kalau benar-benar tidak ada yang layak diucapkan.";
@@ -1633,7 +1617,7 @@ function buildAutoChatPrompt(mode, forceSpeak = false, addressPeer = false) {
     followup:
       "Pesan terakhir lu di main-chat barusan ditanggapi. Lanjutkan natural HANYA kalau pesan terbaru memang nyambung ke omongan lu. Kalau obrolan sudah selesai atau tidak nyambung, tulis persis NO_REPLY.",
     starter:
-      `Main-chat lagi sepi. Buka obrolan sendiri: topik baru, komentar soal sesuatu yang pernah terjadi (lihat ingatan), teori absurd, observasi random, mini-misteri, tantangan ringan, atau lanjutan topik yang belum selesai. Hindari pertanyaan generik. ${mustSpeak}${addressPeer ? ` Kali ini ajak ${PEER_BOT_NAME} (AI lain di server ini, bot cewek yang santai dan suka nge-tease, bukan manusia) ngobrol: sapa atau tantang dia dengan topik yang spesifik, dan jangan tulis ${NO_REPLY}.` : ""}`,
+      `Main-chat lagi sepi. Buka obrolan sendiri: topik baru, komentar soal sesuatu yang pernah terjadi (lihat ingatan), teori absurd, observasi random, mini-misteri, tantangan ringan, atau lanjutan topik yang belum selesai. Hindari pertanyaan generik. ${mustSpeak}`,
   };
 
   const sinceHuman = lastHumanTs();
@@ -1675,11 +1659,7 @@ async function autoChatSpeak(mode, { force = false } = {}) {
   try {
     const forceSpeak = mode !== "followup" && (force || diag.silentStreak >= AUTOCHAT_FORCE_AFTER_SILENT);
     diag.aiCalls++;
-    const addressPeer = Boolean(
-      mode === "starter" && !force && peerAI && PEER_STARTER_CHANCE > 0 &&
-      peerAI.canStartSession({ humanRecent: humanActivity(5 * 60 * 1000).count > 0 }) && chance(PEER_STARTER_CHANCE)
-    );
-    const result = await runAI(buildAutoChatPrompt(mode, forceSpeak, addressPeer));
+    const result = await runAI(buildAutoChatPrompt(mode, forceSpeak));
 
     if (result.status === "unavailable") {
       diag.aiFail++;
@@ -1712,7 +1692,7 @@ async function autoChatSpeak(mode, { force = false } = {}) {
     const gate2 = speakGate({ mode, force, ignoreBusy: true });
     if (gate2) { noteDecision(mode, "skipped", `${gate2} (berubah saat menunggu AI)`); return "skipped"; }
 
-    const sent = await safeSend(mainChat.channel, addressPeer ? `<@${PEER_BOT_ID}> ${text}` : text);
+    const sent = await safeSend(mainChat.channel, text);
     if (!sent) {
       noteDecision(mode, "failed", "Discord menolak kirim (izin SendMessages/ViewChannel hilang atau channel terhapus)");
       void validateMainChat(); // perbarui status supaya terlihat jelas di diagnostik
@@ -1736,7 +1716,6 @@ async function autoChatSpeak(mode, { force = false } = {}) {
     saveBrainMemory();
 
     registerCelsMainMessage(text, mode);
-    if (addressPeer && peerAI) peerAI.markSessionStart();
     noteDecision(mode, "sent", force ? "terkirim (dipaksa admin)" : "terkirim");
     log("AUTOCHAT", `Terkirim (${mode}).`);
     return "sent";
@@ -1919,14 +1898,6 @@ function schedulerWatchdog() {
 // COMMANDS
 // =====================================================
 
-// Command lama (/cels, /celsadmin, /celsbrain) DIPERTAHANKAN supaya kebiasaan lama tidak rusak.
-// Alias baru (/aeden, /aedenadmin, /aedenbrain) memakai handler yang sama lewat COMMAND_ALIASES.
-const COMMAND_ALIASES = new Map([
-  ["aeden", "cels"],
-  ["aedenadmin", "celsadmin"],
-  ["aedenbrain", "celsbrain"],
-]);
-
 const MOOD_CHOICES = [
   { name: "Normal", value: "normal" },
   { name: "Savage", value: "savage" },
@@ -1985,74 +1956,8 @@ function buildBrainCommand(name, description) {
     );
 }
 
-// =====================================================
-// PEER AI (Aeden x Cels): interaksi AI-ke-AI lewat Discord, aman untuk dua proses terpisah.
-// Logikanya ada di peer-ai.js; di sini hanya disambungkan ke sistem Cels yang sudah ada.
-// =====================================================
-
-peerAI = createPeerAI({
-  client,
-  guildId: GUILD_ID,
-  selfName: "Aeden",
-  peerName: PEER_BOT_NAME,
-  peerBotId: PEER_BOT_ID,
-  ownerId: OWNER_ID,
-  identityNote: "PENTING: sekarang \"Cels\" adalah nama AI lain di server ini (bot cewek), BUKAN nama lama lu. Abaikan anggapan lama bahwa \"Cels\" itu lu sendiri; di obrolan ini Cels adalah lawan bicara lu.",
-  defaultChannelId: MAIN_CHAT_CHANNEL_ID,
-  defaults: {
-    enabled: PEER_ENABLED,
-    maxChain: PEER_MAX_CHAIN,
-    cooldownMs: PEER_COOLDOWN_MS,
-    spontaneous: PEER_SPONTANEOUS,
-    channelIds: PEER_CHANNEL_IDS,
-  },
-  hardDisabled: !PEER_ENABLED,
-  persisted: loadedStore.peer,
-  save: saveBrainMemory,
-  generate: (prompt) => runAI(prompt), // memakai Gemini + persona Cels yang sudah ada
-  send: (channel, text, trigger) => safeReply(trigger, text),
-  extraGate: ({ spontaneous }) => {
-    if (shuttingDown) return "bot sedang shutdown";
-    if (!provider) return "GEMINI_API_KEY kosong";
-    if (!settings.aiEnabled) return "AI dimatikan admin";
-    if (isSleeping()) return "Aeden sedang disuruh tidur pemilik";
-    if (!provider.isAvailable()) return "AI sedang dijeda (backoff)";
-    if (autoChat.busy || autoChat.mentionsInFlight > 0) return "Aeden sedang memproses pesan lain";
-    if (spontaneous) {
-      if (!settings.autonomousEnabled) return "perilaku otonom dimatikan admin";
-      if (!settings.autonomousChatEnabled) return "autonomous chat dimatikan";
-    }
-    return null;
-  },
-  cleanName,
-  isSecret: (text) => BRAIN_SECRET_RE.test(text) || SECRETS.some((secret) => text.includes(secret)),
-  isTooSimilar,
-  rememberOutput: rememberCelsOutput,
-  onPeerSeen: (message) => {
-    if (!isMainChatChannel(message.channel.id)) return;
-    pushMainChatEntry({
-      id: message.id,
-      authorId: message.author.id,
-      name: PEER_BOT_NAME,
-      text: cleanUserText(message.cleanContent || message.content, 200),
-      ts: message.createdTimestamp,
-      cels: false,
-      peer: true,
-    });
-  },
-  onSent: (text, sent) => {
-    lastCelsMainAt = Date.now();
-    if (sent && isMainChatChannel(sent.channelId)) {
-      pushMainChatEntry({ id: sent.id, authorId: client.user ? client.user.id : "cels", name: "Aeden", text: cleanUserText(text, 200), ts: Date.now(), cels: true });
-    }
-  },
-  log,
-  logWarn,
-});
-
 const commands = [
   buildMoodCommand("aeden", "Berinteraksi dengan Aeden"),
-  buildMoodCommand("cels", "Berinteraksi dengan Aeden (command lama)"),
   new SlashCommandBuilder().setName("memory").setDescription("Lihat memory Aeden tentang lu"),
   new SlashCommandBuilder()
     .setName("remember")
@@ -2069,31 +1974,7 @@ const commands = [
     .addUserOption((option) => option.setName("user").setDescription("Target").setRequired(false)),
   new SlashCommandBuilder().setName("universe").setDescription("Buka alternate universe"),
   buildAdminCommand("aedenadmin", "Kontrol & diagnostik sistem Aeden (admin)"),
-  buildAdminCommand("celsadmin", "Kontrol & diagnostik sistem Aeden (admin, command lama)"),
   buildBrainCommand("aedenbrain", "Lihat atau hapus memori otak Aeden (admin)"),
-  buildBrainCommand("celsbrain", "Lihat atau hapus memori otak Aeden (admin, command lama)"),
-  new SlashCommandBuilder()
-    .setName("aedenpeer")
-    .setDescription("Pengaturan interaksi AI-ke-AI Aeden x Cels (admin)")
-    .addStringOption((option) =>
-      option.setName("aksi").setDescription("Mau ngapain").setRequired(true)
-        .addChoices(
-          { name: "Status", value: "status" },
-          { name: "Aktifkan interaksi", value: "on" },
-          { name: "Nonaktifkan interaksi", value: "off" },
-          { name: "Percakapan spontan: nyala", value: "spontan_on" },
-          { name: "Percakapan spontan: mati", value: "spontan_off" },
-          { name: "Atur maks balasan berantai (isi angka 1-6)", value: "set_chain" },
-          { name: "Atur cooldown antar sesi (isi angka, detik)", value: "set_cooldown" },
-          { name: "Izinkan channel (isi channel)", value: "channel_add" },
-          { name: "Cabut izin channel (isi channel)", value: "channel_remove" },
-          { name: "Kembalikan channel ke default (main-chat)", value: "channel_reset" },
-          { name: "Reset sesi & cooldown", value: "reset_sesi" },
-          { name: "Hapus catatan interaksi", value: "hapus_catatan" }
-        )
-    )
-    .addIntegerOption((option) => option.setName("angka").setDescription("Nilai untuk set_chain / set_cooldown").setRequired(false).setMinValue(1).setMaxValue(3600))
-    .addChannelOption((option) => option.setName("channel").setDescription("Text channel").setRequired(false).addChannelTypes(ChannelType.GuildText)),
 ].map((command) => command.toJSON());
 
 async function registerCommands() {
@@ -2189,8 +2070,8 @@ function adminStatusText() {
 // PERINTAH PEMILIK: tidur / bangun (diverifikasi dari ID Discord asli)
 // =====================================================
 
-const OWNER_SLEEP_RE = /^aeden[\s,:!.]+(?:tolong\s+|ayo\s+|udah\s+|sana\s+|waktunya\s+)*(tidur|bobo|sleep|istirahat|diam|diem|mute)\b(?:\s+(?:dulu|aja|ya))*(?:\s+(?:selama\s+)?(\d{1,3})\s*(menit|mnt|m|jam|j|h|hari|d)\b)?/i;
-const OWNER_WAKE_RE = /^aeden[\s,:!.]+(?:ayo\s+|udah\s+)*(bangun|wake|melek|aktif|bangkit)\b/i;
+const OWNER_SLEEP_RE = /^aeden[\s,:!.]+(?:tolong\s+|ayo\s+|udah\s+|sana\s+|waktunya\s+)*(tidur|bobo|sleep|istirahat|diam|diem|mute)\b(?:\s+(?:dulu|aja|ya))*(?:\s+(?:selama\s+)?(\d{1,3})\s*(menit|mnt|m|jam|j|h|hari|d)\b)?(?:\s+(?:dulu|aja|ya|dong))*\s*[.!~]*\s*$/i;
+const OWNER_WAKE_RE = /^aeden[\s,:!.]+(?:ayo\s+|udah\s+)*(bangun|wake|melek|aktif|bangkit)\b(?:\s+(?:dong|ya|sekarang|aja))*\s*[.!~]*\s*$/i;
 
 // Mengembalikan { type: "sleep", ms } (ms = -1 untuk tanpa batas), { type: "wake" }, atau null.
 function parseOwnerCommand(text) {
@@ -2237,8 +2118,6 @@ async function onReady() {
   checkAdminRole(client.guilds.cache.get(GUILD_ID));
   await validateMainChat();
   await connectToVC();
-
-  if (peerAI) peerAI.validateBoot();
 
   // Scheduler dimulai SETELAH bot siap; tidak bergantung pada pesan masuk.
   startScheduler();
@@ -2291,11 +2170,6 @@ function reactiveAllowed(channelId) {
 async function onMessageCreate(message) {
   try {
     if (message.author.bot) {
-      // Pengecualian khusus HANYA untuk bot peer yang dikenali lewat Discord User ID (bukan username).
-      // Bot lain, webhook, dan pesan Cels sendiri tetap ditolak.
-      if (peerAI && peerAI.isPeerAuthor(message) && message.guild && message.guild.id === GUILD_ID) {
-        void peerAI.handleMessage(message); // tidak pernah reject; semua error ditangani di dalam
-      }
       return;
     }
     if (!message.guild || message.guild.id !== GUILD_ID) return;
@@ -2378,8 +2252,7 @@ async function onMessageCreate(message) {
     // Reaksi spontan terhadap obrolan (tanpa mention) hanya di main-chat.
     // Pesan yang jelas ditujukan ke bot lain (mention atau menyebut namanya) tidak boleh diserobot.
     const addressedToPeer =
-      Boolean(PEER_BOT_ID && (rawContent.includes(`<@${PEER_BOT_ID}>`) || rawContent.includes(`<@!${PEER_BOT_ID}>`))) ||
-      rawContent.toLowerCase().split(/[^\p{L}\p{N}_]+/u).includes(PEER_BOT_NAME.toLowerCase());
+      message.mentions.users?.some((u) => u.bot && u.id !== client.user?.id) || /\bcels\b/i.test(rawContent);
     if (isMainChatChannel(message.channel.id) && !addressedToPeer) await handleMainChatAutonomy();
   } catch (error) {
     logError("DISCORD", "Message error:", error);
@@ -2431,21 +2304,21 @@ async function onInteraction(interaction) {
 
     const userId = interaction.user.id;
     const userName = displayNameOfInteraction(interaction);
-    const name = COMMAND_ALIASES.get(interaction.commandName) || interaction.commandName; // alias Aeden -> handler lama
+    const name = interaction.commandName;
 
     if (!cooldowns.ready(`cmd:${userId}`, LIMITS.commandCooldownMs)) {
       await interaction.reply({ content: "pelan-pelan dong.", flags: EPHEMERAL });
       return;
     }
 
-    if (name === "cels") {
+    if (name === "aeden") {
       const mode = interaction.options.getString("mode");
       if (mode) {
         if (!isCelsAdmin(interaction)) {
           await interaction.reply({ content: "ngubah mood Aeden khusus Aeden Admin (role redflagfinalboss). kalau cuma mau lihat mood, pakai /aeden tanpa opsi.", flags: EPHEMERAL });
           return;
         }
-        celsMood = mode === "manja" ? "nyinyir" : mode; // "manja" sudah dihapus dari persona Aeden
+        celsMood = mode;
         await interaction.reply(`🎭 Mood Aeden sekarang: **${celsMood}**`);
       } else {
         await interaction.reply(`gue lagi **${celsMood}** dengan energy **${celsEnergy}/100**.`);
@@ -2453,7 +2326,7 @@ async function onInteraction(interaction) {
       return;
     }
 
-    if (name === "celsbrain") {
+    if (name === "aedenbrain") {
       if (!isAdmin(interaction)) { await interaction.reply({ content: ADMIN_ONLY_TEXT, flags: EPHEMERAL }); return; }
       const action = interaction.options.getString("aksi");
 
@@ -2483,7 +2356,7 @@ async function onInteraction(interaction) {
       return;
     }
 
-    if (name === "celsadmin") {
+    if (name === "aedenadmin") {
       if (!isAdmin(interaction)) { await interaction.reply({ content: ADMIN_ONLY_TEXT, flags: EPHEMERAL }); return; }
 
       const key = interaction.options.getString("setting");
@@ -2528,29 +2401,6 @@ async function onInteraction(interaction) {
       return;
     }
 
-    if (name === "aedenpeer") {
-      if (!isAdmin(interaction)) { await interaction.reply({ content: ADMIN_ONLY_TEXT, flags: EPHEMERAL }); return; }
-      if (!peerAI) { await interaction.reply({ content: "modul interaksi AI belum aktif.", flags: EPHEMERAL }); return; }
-      const aksi = interaction.options.getString("aksi");
-      const angka = interaction.options.getInteger("angka");
-      const channelOpt = interaction.options.getChannel("channel");
-      let note = "";
-      if (aksi === "on") note = peerAI.setEnabled(true);
-      else if (aksi === "off") note = peerAI.setEnabled(false);
-      else if (aksi === "spontan_on") note = peerAI.setSpontaneous(true);
-      else if (aksi === "spontan_off") note = peerAI.setSpontaneous(false);
-      else if (aksi === "set_chain") note = angka === null ? "isi opsi angka (1-6)." : peerAI.setMaxChain(angka);
-      else if (aksi === "set_cooldown") note = angka === null ? "isi opsi angka (10-3600 detik)." : peerAI.setCooldownSeconds(angka);
-      else if (aksi === "channel_add") note = channelOpt ? peerAI.addChannel(channelOpt.id) : "isi opsi channel.";
-      else if (aksi === "channel_remove") note = channelOpt ? peerAI.removeChannel(channelOpt.id) : "isi opsi channel.";
-      else if (aksi === "channel_reset") note = peerAI.resetChannels();
-      else if (aksi === "reset_sesi") note = peerAI.resetSession();
-      else if (aksi === "hapus_catatan") note = peerAI.clearNotes();
-      log("ADMIN", `/aedenpeer ${aksi} oleh ${userId}`);
-      await interaction.reply({ content: truncate(`${note ? note + "\n\n" : ""}${peerAI.statusText()}`, 1900), flags: EPHEMERAL });
-      return;
-    }
-
     if (name === "remember") {
       const text = interaction.options.getString("text");
       const saved = memories.addUserFact(userId, text, "command");
@@ -2560,7 +2410,7 @@ async function onInteraction(interaction) {
     }
 
     if (name === "memory") {
-      await interaction.reply({ content: `🧠 **Memory Aeden tentang ${userName}**\n\n${memories.formatFacts(userId)}`, flags: EPHEMERAL });
+      await interaction.reply({ content: truncate(`🧠 **Memory Aeden tentang ${userName}**\n\n${memories.formatFacts(userId)}`, 1900), flags: EPHEMERAL });
       return;
     }
 
@@ -2580,13 +2430,13 @@ async function onInteraction(interaction) {
 
     if (name === "diary") {
       const entries = diary.list(8).map((entry) => `• ${entry.text}`).join("\n");
-      await interaction.reply(`📖 **AEDEN'S DIARY**\n\n${entries || "Diary masih kosong..."}`);
+      await interaction.reply(truncate(`📖 **AEDEN'S DIARY**\n\n${entries || "Diary masih kosong..."}`, 1900));
       return;
     }
 
     if (name === "lore") {
       const entries = lore.list(10).map((entry) => `• ${entry.text}`).join("\n");
-      await interaction.reply(`🌌 **SERVER LORE**\n\n${entries || "Belum ada sejarah. Server masih terlalu normal."}`);
+      await interaction.reply(truncate(`🌌 **SERVER LORE**\n\n${entries || "Belum ada sejarah. Server masih terlalu normal."}`, 1900));
       return;
     }
 
@@ -2681,7 +2531,7 @@ if (TEST_MODE) {
     setBootAt: (value) => { BOOT_AT_REF.value = value; },
     getTimers: () => ({ schedulerTimer, tickRunning }),
     killSchedulerForTest: () => { if (schedulerTimer) clearTimeout(schedulerTimer); schedulerTimer = null; tickRunning = false; },
-    CELS_MEMORY_PATH, OWNER_ID, getPeerAI: () => peerAI,
+    CELS_MEMORY_PATH, OWNER_ID,
   };
 } else {
   client.login(TOKEN).catch((error) => {
